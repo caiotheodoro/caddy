@@ -55,6 +55,9 @@ const DefaultMaxWriteChunk = 64 * 1024
 // HardDeadline, if non-zero, caps the result either way, so this can't
 // silently defeat an explicitly configured ReadTimeout/WriteTimeout
 // ceiling.
+//
+// An override with a negative timeout sets the internal disabled state,
+// in which case there is no idle deadline but HardDeadline still applies.
 type IdleDeadline struct {
 	Start        time.Time
 	Timeout      time.Duration
@@ -62,9 +65,13 @@ type IdleDeadline struct {
 	HardDeadline time.Time
 
 	transferred int64
+	disabled    bool
 }
 
 func (d *IdleDeadline) next() (deadline time.Time) {
+	if d.disabled {
+		return d.HardDeadline
+	}
 	if d.MinRate > 0 {
 		allowance := d.Timeout + rateCredit(d.transferred, d.MinRate)
 		if allowance < d.Timeout { // the sum overflowed
@@ -108,13 +115,15 @@ type idleOverride struct {
 
 // override replaces the timeout and minimum rate, counting the MinRate
 // allowance from now, and returns what restore needs to put the
-// previous settings back. HardDeadline is kept.
+// previous settings back. A negative timeout disables the idle deadline.
+// HardDeadline is kept either way.
 func (d *IdleDeadline) override(timeout time.Duration, minRate int64) idleOverride {
 	o := idleOverride{prev: *d, at: time.Now()}
 	d.Start = o.at
 	d.Timeout = timeout
 	d.MinRate = minRate
 	d.transferred = 0
+	d.disabled = timeout < 0
 	return o
 }
 
@@ -204,7 +213,7 @@ func (r *IdleTimeoutReader) SetReadDeadline(deadline time.Time) error {
 	prev := r.handlerDeadline
 	r.handlerDeadline = deadline
 	install := r.ceilingLocked()
-	pinned := (r.reading && r.armed == deadlineIdle) || r.keepExpiredLocked()
+	pinned := (r.reading && r.armed == deadlineIdle && !r.Deadline.disabled) || r.keepExpiredLocked()
 	if pinned && (install.IsZero() || r.installed.Before(install)) {
 		install = r.installed
 	}
@@ -327,7 +336,9 @@ func (r *IdleTimeoutReader) rearmLocked() {
 
 func (r *IdleTimeoutReader) setDeadlineLocked(logMessage string) {
 	deadline := r.Deadline.next()
-	if !r.handlerDeadline.IsZero() && deadline.After(r.handlerDeadline) {
+	// A disabled idle timeout with no hard deadline produces the zero
+	// deadline. A handler-set deadline still applies in that case.
+	if !r.handlerDeadline.IsZero() && (deadline.IsZero() || deadline.After(r.handlerDeadline)) {
 		deadline = r.handlerDeadline
 	}
 
@@ -479,7 +490,9 @@ func (w *IdleTimeoutWriter) resetDeadline() {
 	}
 
 	deadline := w.Deadline.next()
-	if !w.handlerDeadline.IsZero() && deadline.After(w.handlerDeadline) {
+	// A disabled idle timeout with no hard deadline produces the zero
+	// deadline. A handler-set deadline still applies in that case.
+	if !w.handlerDeadline.IsZero() && (deadline.IsZero() || deadline.After(w.handlerDeadline)) {
 		deadline = w.handlerDeadline
 	}
 

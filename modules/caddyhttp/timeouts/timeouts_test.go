@@ -39,6 +39,22 @@ func (w *readDeadlineRecorder) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
+type readWriteDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadlines  []time.Time
+	writeDeadlines []time.Time
+}
+
+func (w *readWriteDeadlineRecorder) SetReadDeadline(deadline time.Time) error {
+	w.readDeadlines = append(w.readDeadlines, deadline)
+	return nil
+}
+
+func (w *readWriteDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.writeDeadlines = append(w.writeDeadlines, deadline)
+	return nil
+}
+
 // pacedReader emits chunkCount chunks of chunkSize bytes, sleeping delay
 // before each one, simulating a client that trickles a request body.
 type pacedReader struct {
@@ -271,6 +287,71 @@ func TestTimeoutsOverrideServerWide(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rec.deadlines, 3)
 	assert.WithinRange(t, rec.deadlines[2], before.Add(serverTimeout), time.Now().Add(serverTimeout))
+}
+
+// TestTimeoutsNegativeDisablesInheritedIdleTimeouts checks that a
+// negative route timeout disables the inherited idle timeout without
+// disabling the hard whole-transfer deadline, and that the inherited
+// settings are restored when the route ends.
+func TestTimeoutsNegativeDisablesInheritedIdleTimeouts(t *testing.T) {
+	const serverTimeout = time.Hour
+	readHard := time.Now().Add(2 * time.Hour)
+	writeHard := time.Now().Add(3 * time.Hour)
+
+	rec := &readWriteDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("body"))
+	reader := &caddyhttp.IdleTimeoutReader{
+		ReadCloser: req.Body,
+		Ctrl:       http.NewResponseController(rec),
+		Deadline: caddyhttp.IdleDeadline{
+			Start:        time.Now(),
+			Timeout:      serverTimeout,
+			HardDeadline: readHard,
+		},
+		Logger: zap.NewNop(),
+	}
+	req.Body = reader
+	writer := &caddyhttp.IdleTimeoutWriter{
+		ResponseWriterWrapper: &caddyhttp.ResponseWriterWrapper{ResponseWriter: rec},
+		Ctrl:                  http.NewResponseController(rec),
+		Deadline: caddyhttp.IdleDeadline{
+			Start:        time.Now(),
+			Timeout:      serverTimeout,
+			HardDeadline: writeHard,
+		},
+		Logger: zap.NewNop(),
+	}
+	req = req.WithContext(caddyhttp.ContextWithIdleTimeouts(req.Context(), reader, writer))
+
+	tm := Timeouts{ReadTimeout: -time.Second, WriteTimeout: -time.Second, logger: zap.NewNop()}
+	err := tm.ServeHTTP(writer, req, caddyhttp.HandlerFunc(func(w http.ResponseWriter, r *http.Request) error {
+		// overridden in place rather than wrapped again
+		assert.Same(t, writer, w)
+		assert.Same(t, reader, r.Body)
+
+		_, err := r.Body.Read(make([]byte, 1))
+		require.NoError(t, err)
+		_, err = w.Write([]byte("x"))
+		require.NoError(t, err)
+		return nil
+	}))
+	require.NoError(t, err)
+
+	require.NotEmpty(t, rec.readDeadlines)
+	assert.Equal(t, readHard, rec.readDeadlines[0],
+		"the disabled read idle timeout must leave the hard deadline in place")
+	require.NotEmpty(t, rec.writeDeadlines)
+	assert.Equal(t, writeHard, rec.writeDeadlines[0],
+		"the disabled write idle timeout must leave the hard deadline in place")
+	require.Len(t, rec.readDeadlines, 2)
+	require.Len(t, rec.writeDeadlines, 2)
+
+	// the inherited settings are back once the handler returns, and the
+	// armed deadlines were moved back to them
+	assert.Equal(t, serverTimeout, reader.Deadline.Timeout)
+	assert.Equal(t, serverTimeout, writer.Deadline.Timeout)
+	assert.WithinRange(t, rec.readDeadlines[1], time.Now().Add(serverTimeout-time.Second), time.Now().Add(serverTimeout))
+	assert.WithinRange(t, rec.writeDeadlines[1], time.Now().Add(serverTimeout-time.Second), time.Now().Add(serverTimeout))
 }
 
 func TestTimeoutsKeepServerWideMaxWriteChunk(t *testing.T) {

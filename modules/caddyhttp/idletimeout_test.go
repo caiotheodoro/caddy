@@ -1036,6 +1036,36 @@ func TestIdleTimeoutWriter_HandlerDeadline(t *testing.T) {
 	}
 }
 
+// TestIdleTimeoutWriterDisabledHandlerDeadline checks that a handler
+// deadline still applies while the idle deadline is disabled, and that
+// restoring the override brings the idle deadline back.
+func TestIdleTimeoutWriterDisabledHandlerDeadline(t *testing.T) {
+	const idle = time.Hour
+	handlerDeadline := time.Now().Add(2 * time.Hour)
+
+	rec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	w := &IdleTimeoutWriter{
+		ResponseWriterWrapper: &ResponseWriterWrapper{ResponseWriter: rec},
+		Ctrl:                  http.NewResponseController(rec),
+		Deadline:              IdleDeadline{Timeout: idle},
+		Logger:                zap.NewNop(),
+	}
+	restore := w.Override(-time.Second, 0, 0)
+
+	// handlers usually reach the writer through other wrappers
+	ctrl := http.NewResponseController(&ResponseWriterWrapper{ResponseWriter: w})
+	require.NoError(t, ctrl.SetWriteDeadline(handlerDeadline))
+
+	_, err := w.Write([]byte("x"))
+	require.NoError(t, err)
+	restore()
+
+	require.Len(t, rec.deadlines, 3)
+	assert.Equal(t, handlerDeadline, rec.deadlines[0])
+	assert.Equal(t, handlerDeadline, rec.deadlines[1])
+	assert.WithinRange(t, rec.deadlines[2], time.Now().Add(idle-time.Second), time.Now().Add(idle))
+}
+
 // readFromCounter is a fake http.ResponseWriter that records how many
 // times ReadFrom was called on it and the size of the largest call, so
 // tests can assert on chunking behavior deterministically instead of
@@ -1158,6 +1188,30 @@ func TestIdleDeadlineOverrideRestore(t *testing.T) {
 	assert.WithinRange(t, d.Start,
 		start.Add(10*time.Second).Add(before.Sub(o.at.Add(10*time.Second))),
 		start.Add(10*time.Second).Add(after.Sub(o.at.Add(10*time.Second))))
+}
+
+// TestIdleDeadlineOverrideRestoreDisabledState checks that a negative
+// override disables the idle deadline, a positive nested override enables
+// it again, and restoring them puts the previous states back in order.
+func TestIdleDeadlineOverrideRestoreDisabledState(t *testing.T) {
+	hard := time.Now().Add(time.Hour)
+	d := IdleDeadline{Timeout: time.Second, HardDeadline: hard}
+
+	disable := d.override(-time.Second, 0)
+	assert.True(t, d.disabled)
+	assert.Equal(t, hard, d.next())
+
+	enable := d.override(time.Minute, 0)
+	assert.False(t, d.disabled)
+	assert.NotEqual(t, hard, d.next())
+
+	d.restore(enable)
+	assert.True(t, d.disabled)
+	assert.Equal(t, hard, d.next())
+
+	d.restore(disable)
+	assert.False(t, d.disabled)
+	assert.Equal(t, time.Second, d.Timeout)
 }
 
 // TestIdleTimeoutReaderOverrideSuspendsMinRate checks that time spent
@@ -1452,6 +1506,38 @@ func TestIdleTimeoutReader_HandlerDeadline(t *testing.T) {
 	}
 }
 
+// TestIdleTimeoutReaderDisabledHandlerDeadline checks that a handler
+// deadline still applies while the idle deadline is disabled, and that
+// restoring the override brings the idle deadline back.
+func TestIdleTimeoutReaderDisabledHandlerDeadline(t *testing.T) {
+	const idle = time.Hour
+	handlerDeadline := time.Now().Add(2 * time.Hour)
+
+	rec := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	r := &IdleTimeoutReader{
+		ReadCloser: io.NopCloser(strings.NewReader("abcd")),
+		Ctrl:       http.NewResponseController(rec),
+		Deadline:   IdleDeadline{Timeout: idle},
+		Logger:     zap.NewNop(),
+	}
+	restore := r.Override(-time.Second, 0)
+
+	// handlers usually reach the reader through other wrappers
+	w := &readDeadlineWriter{ResponseWriterWrapper: ResponseWriterWrapper{ResponseWriter: rec}, reader: r}
+	ctrl := http.NewResponseController(&ResponseWriterWrapper{ResponseWriter: w})
+	require.NoError(t, ctrl.SetReadDeadline(handlerDeadline))
+
+	_, err := r.Read(make([]byte, 1))
+	require.NoError(t, err)
+	restore()
+
+	deadlines := rec.snapshot()
+	require.Len(t, deadlines, 3)
+	assert.Equal(t, handlerDeadline, deadlines[0])
+	assert.Equal(t, handlerDeadline, deadlines[1])
+	assert.WithinRange(t, deadlines[2], time.Now().Add(idle-time.Second), time.Now().Add(idle))
+}
+
 // TestIdleTimeoutReaderHandlerDeadlineDuringRead checks that a handler
 // can bring the idle deadline of a blocked read forward but can't
 // remove it or push it back.
@@ -1496,6 +1582,41 @@ func TestIdleTimeoutReaderHandlerDeadlineDuringRead(t *testing.T) {
 		deadlines = w.snapshot()
 		assert.True(t, deadlines[len(deadlines)-1].IsZero(), "Test %d (%s): the deadline should be cleared at EOF", i, tc.name)
 	}
+}
+
+// TestIdleTimeoutReaderHandlerDeadlineDuringDisabledRead checks that a
+// handler can still bring a read deadline forward while the idle timeout
+// is disabled: there is no in-flight idle deadline to preserve.
+func TestIdleTimeoutReaderHandlerDeadlineDuringDisabledRead(t *testing.T) {
+	handlerDeadline := time.Now().Add(time.Minute)
+	body := &blockingReadCloser{started: make(chan struct{}), release: make(chan struct{})}
+	w := &readDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	r := &IdleTimeoutReader{
+		ReadCloser: body,
+		Ctrl:       http.NewResponseController(w),
+		Deadline:   IdleDeadline{Timeout: time.Hour},
+		Logger:     zap.NewNop(),
+	}
+	restore := r.Override(-time.Second, 0)
+	defer restore()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		_, _ = r.Read(make([]byte, 1))
+	}()
+	<-body.started
+
+	require.NoError(t, r.SetReadDeadline(handlerDeadline))
+	deadlines := w.snapshot()
+	require.Len(t, deadlines, 2)
+	assert.True(t, deadlines[0].IsZero(), "the disabled idle timeout should not arm a deadline")
+	assert.Equal(t, handlerDeadline, deadlines[1])
+
+	close(body.release)
+	<-readDone
+	deadlines = w.snapshot()
+	assert.True(t, deadlines[len(deadlines)-1].IsZero(), "the deadline should be cleared at EOF")
 }
 
 // TestIdleTimeoutReaderHandlerDeadlineAfterTimeout checks that a
